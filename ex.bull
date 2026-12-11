@@ -1,0 +1,25 @@
+struct Foo1[T] {
+    own x: T;
+    
+    fn ctor(new zer self: Foo1, own val: T) return new Foo1 {
+        self.val &= val;
+        return;
+    }
+
+    fn drop(own self: Foo1) !new = null;
+
+    ext FooX;
+}
+
+ext[T] in Foo1[T] {
+    fn thing(mut self: Foo1) yield let T {
+        yield let self.x;
+        @@Fmt::Println("HEY");
+    }
+}
+
+ext Foo1::FooX in Foo1[I32] {
+    fn increment(mut self: Foo1) throw Math::OverflowError {
+        self.x = self.x.strict_add(1)?;
+    }
+}
