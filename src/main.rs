@@ -1,9 +1,11 @@
-use std::io::Read;
+use std::{io::Read, time::Instant};
 
 use bullseye::input::{
-    Error, LineLocs, Spanned, ast::expr::Expr, parsing::Parser as TkParser, tokens::{DisplayWithSrc, lex},
+    Error, LineLocs, ast1::stmt::StmtBlock, parsing::Parser as TkParser, pretty::Printer,
+    tokens::lex,
 };
 use clap::Parser;
+use ustr::Ustr;
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -14,22 +16,68 @@ pub struct Args {
     input: Option<String>,
 }
 
+#[salsa::db]
+#[derive(Default, Clone)]
+pub struct Db {
+    storage: salsa::Storage<Self>,
+}
+
+#[salsa::db]
+impl salsa::Database for Db {}
+
+#[salsa::input]
+pub struct SourceFile {
+    pub text: String,
+}
+
+// #[derive(PartialEq)]
+// pub struct Parsed {
+//     pub ast: Option<StmtBlock>,
+//     pub errors: Vec<Error>,
+// }
+
 fn print_err(e: Error, line_locs: &LineLocs) {
     let (line, col) = line_locs.locate(e.at.start);
-    eprintln!("error at {line}:{col}: {}", e.reason);
-    // Display text citations for small errors
+    let line_human = line + 1;
+    eprintln!("ERROR at {line_human}:{col}: {}", e.reason);
+
     if line_locs.locate(e.at.start).0 == line {
         let line_byte = line_locs.line_byte(line);
         let next_line = line_locs.line_byte(line + 1);
-        let full_quote = line_locs.src()[line_byte..next_line].trim();
-        let pos = line_byte + (full_quote.len() - full_quote.trim_start().len());
+        let full_quote = line_locs.src()[line_byte as usize..next_line as usize].trim_end();
+        let trimmed = full_quote.trim_start();
+        let pos = line_byte + (full_quote.len() - trimmed.len()) as u32;
+
         eprintln!(
             "    {}\n    {}{}",
-            full_quote.trim(),
-            " ".repeat(e.at.start - pos),
-            "^".repeat(e.at.len())
+            trimmed,
+            " ".repeat((e.at.start - pos) as usize),
+            "^".repeat((e.at.end - e.at.start) as usize)
         );
     }
+
+    if let Some((at, msg)) = e.note {
+        let (line, col) = line_locs.locate(at.start);
+        let line_human = line + 1;
+
+        let line_byte = line_locs.line_byte(line);
+        let next_line = line_locs.line_byte(line + 1);
+        let full_quote = line_locs.src()[line_byte as usize..next_line as usize].trim_end();
+        let trimmed = full_quote.trim_start();
+        let pos = line_byte + (full_quote.len() - trimmed.len()) as u32;
+
+        eprintln!(
+            "    hint: at {line_human}:{col}, {msg}\n        {}\n        {}{}",
+            trimmed,
+            " ".repeat((at.start - pos) as usize),
+            "^".repeat((at.end - at.start) as usize)
+        );
+    }
+}
+
+// Warm up ustr
+fn warmup() {
+    let _ = Ustr::from("__ustr_warmup");
 }
 
 fn main() {
@@ -57,38 +105,37 @@ fn main() {
 
     println!("source has {} lines\n", line_locs.num_lines());
 
-    let tokens = match lex(&src) {
-        Ok(tokens) => {
-            println!(
-                "{:#}",
-                DisplayWithSrc {
-                    trees: &tokens,
-                    line_locs: &line_locs,
-                }
-            );
-            tokens
-        }
-        Err(e) => {
-            print_err(e, &line_locs);
-            std::process::exit(1);
-        }
-    };
+    let start = Instant::now();
+    warmup();
+    println!("warmup took {}us", start.elapsed().as_micros());
 
-    let end = line_locs.src().len()..line_locs.src().len();
-    let p = TkParser::new(
-        &tokens,
-        &line_locs,
-        tokens.first().map(|t| t.span()).unwrap_or(end.clone()),
-        end,
-    );
+    let start = Instant::now();
+    let (trees, errs) = lex(&src);
+    println!("lexing took {}us", start.elapsed().as_micros());
+
+    let start = Instant::now();
+    let p = TkParser::new(&trees, &line_locs);
 
     match p.parse_finish() {
-        Ok(expr) => {
-            let expr: Expr = expr;
-            println!("expr: {expr:#?}")
+        Ok(stmts) if errs.is_empty() => {
+            println!("parsing took {}us", start.elapsed().as_micros());
+            let stmts: StmtBlock = stmts;
+            println!("stmts: {}", Printer::pretty(&src, &stmts));
         }
-        Err(errs) => {
+        Ok(_) => {
+            println!("parsing took {}us", start.elapsed().as_micros());
             for e in errs {
+                print_err(e, &line_locs);
+            }
+
+            std::process::exit(1);
+        }
+        Err(parse_errs) => {
+            for e in errs {
+                print_err(e, &line_locs);
+            }
+
+            for e in parse_errs {
                 print_err(e, &line_locs);
             }
             std::process::exit(1);

@@ -1,10 +1,10 @@
-use logos::Span;
 use ustr::Ustr;
 
 use crate::input::{
-    Error, Sp, Spanned,
-    ast::path::Path,
+    Error, Sp, Span, Spanned,
+    ast1::path::Path,
     parsing::{Parse, Parser, Speculate, peek_leaf},
+    pretty::{Pretty, Printer},
     tokens::Token,
 };
 
@@ -32,6 +32,14 @@ impl Parse for Type {
     }
 }
 
+impl Pretty for Type {
+    fn fmt_pretty(&self, p: &mut Printer) {
+        match self {
+            Self::Path(path) => path.fmt_pretty(p),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum AccessMode {
     Let(Span),
@@ -46,6 +54,15 @@ impl Speculate for AccessMode {
             peek_leaf(p),
             Some(Token::KwLet | Token::KwMut | Token::KwOwn | Token::GenAccess)
         )
+    }
+}
+
+impl Spanned for AccessMode {
+    fn span(&self) -> Span {
+        match self {
+            Self::Let(span) | Self::Mut(span) | Self::Own(span) => *span,
+            Self::Gen(sp) => sp.span(),
+        }
     }
 }
 
@@ -70,6 +87,17 @@ impl Parse for AccessMode {
     }
 }
 
+impl Pretty for AccessMode {
+    fn fmt_pretty(&self, p: &mut Printer) {
+        match self {
+            Self::Let(_) => p.text("let"),
+            Self::Mut(_) => p.text("mut"),
+            Self::Own(_) => p.text("own"),
+            Self::Gen(g) => p.slice(g),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum AccessLetMut {
     Let(Span),
@@ -82,6 +110,14 @@ impl Speculate for AccessLetMut {
     }
 }
 
+impl Spanned for AccessLetMut {
+    fn span(&self) -> Span {
+        match self {
+            Self::Let(span) | Self::Mut(span) => *span,
+        }
+    }
+}
+
 impl Parse for AccessLetMut {
     fn parse(p: &mut Parser) -> Option<Self> {
         if p.peek_token(Token::KwLet) {
@@ -91,6 +127,15 @@ impl Parse for AccessLetMut {
         } else {
             p.add_ouch(Error::ouch("expected `let` or `mut`", p.span()));
             None
+        }
+    }
+}
+
+impl Pretty for AccessLetMut {
+    fn fmt_pretty(&self, p: &mut Printer) {
+        match self {
+            Self::Let(_) => p.text("let"),
+            Self::Mut(_) => p.text("mut"),
         }
     }
 }

@@ -1,3 +1,7 @@
+// pkg means what comes after it is a package name
+// in pkg means we are within a pkg root
+in pkg;
+
 struct Foo1[T] {
     own x: T;
     
@@ -6,9 +10,11 @@ struct Foo1[T] {
         return;
     }
 
-    fn drop(own self: Foo1) !new = null;
+    fn drop(own self: Foo1) = null;
 
     ext FooX;
+
+    (
 }
 
 ext[T] in Foo1[T] {

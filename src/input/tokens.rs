@@ -1,6 +1,6 @@
-use logos::{Logos, Span};
+use logos::Logos;
 
-use crate::input::{Error, LineLocs, Spanned};
+use crate::input::{Error, Span, Spanned};
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Delimiter {
@@ -27,108 +27,22 @@ impl Delimiter {
     }
 }
 
-#[derive(Debug, Clone)]
+pub enum TokenOrDelim {
+    Token(Token),
+    Delim(Delimiter)
+}
+
+#[derive(Debug, Clone, Copy)]
 pub enum Tree {
     Leaf(Token, Span),
-    Group(Delimiter, Vec<Tree>, Span),
-}
-
-impl Tree {
-    pub fn display_with_src(
-        &self,
-        line_locs: &LineLocs<'_>,
-        f: &mut std::fmt::Formatter,
-    ) -> std::fmt::Result {
-        if f.alternate() {
-            self.fmt_pretty(line_locs, f, 0)
-        } else {
-            self.fmt_compact(line_locs, f)
-        }
-    }
-
-    fn fmt_compact(
-        &self,
-        line_locs: &LineLocs<'_>,
-        f: &mut std::fmt::Formatter,
-    ) -> std::fmt::Result {
-        let src = line_locs.src();
-        match self {
-            Tree::Leaf(_, span) => f.write_str(&src[span.start..span.end]),
-            Tree::Group(_, children, span) => {
-                let (open, close) = delims(src, span);
-                f.write_str(open)?;
-                for (i, child) in children.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(" ")?;
-                    }
-                    child.fmt_compact(line_locs, f)?;
-                }
-                f.write_str(close)
-            }
-        }
-    }
-
-    fn fmt_pretty(
-        &self,
-        line_locs: &LineLocs,
-        f: &mut std::fmt::Formatter,
-        depth: usize,
-    ) -> std::fmt::Result {
-        let src = line_locs.src();
-        let indent = "  ".repeat(depth);
-        let (line, col) = line_locs.locate(self.span().start);
-
-        match self {
-            Tree::Leaf(tok, span) => {
-                writeln!(
-                    f,
-                    "{indent}{:?} - {:?} @ {}:{}",
-                    &src[span.start..span.end],
-                    tok,
-                    line + 1,
-                    col + 1
-                )
-            }
-            Tree::Group(d, children, span) => {
-                let (open, close) = delims(src, span);
-                writeln!(f, "{indent}{open} - {:?} @ {}:{}", d, line + 1, col + 1)?;
-                for child in children {
-                    child.fmt_pretty(line_locs, f, depth + 1)?;
-                }
-                writeln!(f, "{indent}{close}")
-            }
-        }
-    }
-}
-
-fn delims<'s>(src: &'s str, span: &Span) -> (&'s str, &'s str) {
-    let text = &src[span.start..span.end];
-    let mut chars = text.char_indices();
-    match (chars.next(), chars.next_back()) {
-        (Some((_, o)), Some((ci, _))) => (&text[..o.len_utf8()], &text[ci..]),
-        _ => ("", ""),
-    }
+    Group(Delimiter, u16, Span),
 }
 
 impl Spanned for Tree {
     fn span(&self) -> Span {
         match self {
-            Self::Leaf(_, sp) | Self::Group(_, _, sp) => sp.clone(),
+            Self::Leaf(_, sp) | Self::Group(_, _, sp) => *sp,
         }
-    }
-}
-
-pub struct DisplayWithSrc<'a> {
-    pub trees: &'a [Tree],
-    pub line_locs: &'a LineLocs<'a>,
-}
-
-impl<'a> std::fmt::Display for DisplayWithSrc<'a> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for tree in self.trees {
-            tree.display_with_src(self.line_locs, f)?;
-        }
-        Ok(())
     }
 }
 
@@ -268,124 +182,180 @@ impl Token {
             _ => None,
         }
     }
+
+    pub fn is_ident(&self) -> bool {
+        matches!(
+            self,
+            Self::Ident | Self::KwDrop | Self::KwSelf | Self::KwCtx | Self::KwImplr
+        )
+    }
 }
 
-pub fn lex(src: &str) -> Result<Vec<Tree>, Error> {
+pub fn lex(src: &str) -> (Vec<Tree>, Vec<Error>) {
     let mut lex = Token::lexer(src);
 
-    let mut stack: Vec<(Delimiter, usize, Vec<Tree>)> = Vec::new();
-    let mut current = Vec::new();
+    // Pre-warm the list.
+    let mut trees = Vec::with_capacity(src.len() / 6 + 12);
+    // let mut trees = Vec::new();
+    let mut errors = Vec::new();
+    let mut push_err = |e: Result<!, Error>| {
+        let Err(e) = e;
+        errors.push(e);
+    };
+
+    // (delim, span_start, tree_idx)
+    let mut stack: Vec<(Delimiter, u32, u16)> = Vec::new();
 
     while let Some(lex_next) = lex.next() {
         let (tok, span) = match lex_next {
             Ok(tk) => (tk, lex.span()),
-            Err(_e) => Error::ouch("idk", lex.span())?,
+            Err(_e) => {
+                push_err(Error::ouch("idk", lex.span().into()));
+                continue;
+            }
         };
 
+        let span: Span = span.into();
+
         if tok == Token::UnterminatedString {
-            Error::ouch("unterminated string", span)?;
+            push_err(Error::ouch("unterminated string", span));
+            break;
         }
 
         if let Some(d) = tok.opener() {
-            stack.push((d, span.start, std::mem::take(&mut current)));
+            stack.push((d, span.start, trees.len() as u16));
+            trees.push(Tree::Group(d, 0, Span::new(0, 0))); // To be filled in later
         } else if let Some(d) = tok.closer() {
-            match stack.pop() {
-                Some((open, start, parent)) if open == d => {
-                    let children = std::mem::replace(&mut current, parent);
-                    current.push(Tree::Group(d, children, start..span.end));
+            'pop_loop: loop {
+                match stack.pop() {
+                    Some((open, start, tree_idx)) => {
+                        let num_trees = trees.len() as u16;
+    
+                        let Some(Tree::Group(_, group_len, group_span)) =
+                            trees.get_mut(tree_idx as usize)
+                        else {
+                            unreachable!();
+                        };
+    
+                        *group_len = (num_trees - tree_idx).saturating_sub(1);
+                        *group_span = Span::new(start, span.end);
+
+                        if open == d{
+                            break;
+                        } else {
+                            push_err(Error::ouch_note(
+                                "unclosed delimiter",
+                                span,
+                                "this is the opening",
+                                Span::new(start, start + 1),
+                            ));
+                        }
+                    }
+                    None => {
+                        push_err(Error::ouch("unexpected closing delimiter", span));
+                        break 'pop_loop;
+                    }
                 }
-                Some((_, start, _)) => {
-                    Error::ouch_note(
-                        "mismatched closing delimiter",
-                        span,
-                        "this is the opening",
-                        start..start + 1,
-                    )?;
-                }
-                None => Error::ouch("unexpected closing delimiter", span)?,
             }
         } else {
-            current.push(Tree::Leaf(tok, span));
+            trees.push(Tree::Leaf(tok, span));
         }
     }
 
-    match stack.pop() {
-        Some((_, start, _)) => Error::ouch("unclosed delimiter".to_owned(), start..start + 1)?,
-        None => Ok(current),
+    while let Some((_, start, tree_idx)) = stack.pop() {
+        let num_trees = trees.len() as u16;
+
+        let Some(Tree::Group(_, group_len, group_span)) =
+            trees.get_mut(tree_idx as usize)
+        else {
+            unreachable!();
+        };
+
+        *group_len = (num_trees - tree_idx).saturating_sub(1);
+        *group_span = Span::new(start, src.len() as u32);
+        
+        push_err(Error::ouch("unclosed delimiter", Span::new(start, start + 1)));
     }
+
+    (trees, errors)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn pretty(src: &str) -> String {
-        let line_locs = LineLocs::new(src);
-        match lex(src) {
-            Ok(trees) => format!(
-                "{:#}",
-                DisplayWithSrc {
-                    trees: &trees,
-                    line_locs: &line_locs
-                }
-            ),
-            Err(e) => format!("{e:?}"),
-        }
-    }
+    // fn pretty(src: &str) -> String {
+    //     let line_locs = LineLocs::new(src);
+    //     match lex(src) {
+    //         Ok(trees) => format!(
+    //             "{:#}",
+    //             DisplayWithSrc {
+    //                 trees: &trees,
+    //                 line_locs: &line_locs
+    //             }
+    //         ),
+    //         Err(e) => format!("{e:?}"),
+    //     }
+    // }
 
-    fn compact(src: &str) -> String {
-        let line_locs = LineLocs::new(src);
-        let trees = lex(src).expect("lex failed");
-        format!(
-            "{}",
-            DisplayWithSrc {
-                trees: &trees,
-                line_locs: &line_locs
-            }
-        )
+    // fn compact(src: &str) -> String {
+    //     let line_locs = LineLocs::new(src);
+    //     let trees = lex(src).expect("lex failed");
+    //     format!(
+    //         "{}",
+    //         DisplayWithSrc {
+    //             trees: &trees,
+    //             line_locs: &line_locs
+    //         }
+    //     )
+    // }
+    //
+
+    fn run(src: &str) -> String {
+        format!("{:?}", lex(src))
     }
 
     #[test]
     fn keywords_and_idents() {
-        insta::assert_snapshot!(pretty("fn foo let mut x_1 _ _a !new pkg"));
+        insta::assert_snapshot!(run("fn foo let mut x_1 _ _a drop pkg"));
     }
 
     #[test]
     fn symbols() {
-        insta::assert_snapshot!(pretty("= &= && || , ; : :: . ? @@ @! #gen"));
+        insta::assert_snapshot!(run("= &= && || , ; : :: . ? @@ @! #gen"));
     }
 
     #[test]
     fn literals() {
-        insta::assert_snapshot!(pretty(r#"42 -7 3.14 "hello" "esc\"aped""#));
+        insta::assert_snapshot!(run(r#"42 -7 3.14 "hello" "esc\"aped""#));
     }
 
     #[test]
     fn comments_skipped() {
-        insta::assert_snapshot!(pretty("a // line\nb /* block\n * more */ c"));
+        insta::assert_snapshot!(run("a // line\nb /* block\n * more */ c"));
     }
 
     #[test]
     fn nested_groups() {
-        insta::assert_snapshot!(pretty("f(a, [b, {c}]) { x; }"));
+        insta::assert_snapshot!(run("f(a, [b, {c}]) { x; }"));
     }
 
     #[test]
     fn multiline_positions() {
-        insta::assert_snapshot!(pretty("a\n  b\n\n    c"));
+        insta::assert_snapshot!(run("a\n  b\n\n    c"));
     }
 
     #[test]
     fn compact_display() {
-        insta::assert_snapshot!(compact("f(a, [b, {c}])"));
+        insta::assert_snapshot!(run("f(a, [b, {c}])"));
     }
 
     #[test]
     fn errors() {
-        insta::assert_snapshot!("unterminated_string", pretty(r#""oops"#));
-        insta::assert_snapshot!("unclosed", pretty("(a"));
-        insta::assert_snapshot!("unexpected_close", pretty("a)"));
-        insta::assert_snapshot!("mismatched", pretty("(a]"));
-        insta::assert_snapshot!("unknown_char", pretty("a $ b"));
+        insta::assert_snapshot!("unterminated_string", run(r#""oops"#));
+        insta::assert_snapshot!("unclosed", run("(a"));
+        insta::assert_snapshot!("unexpected_close", run("a)"));
+        insta::assert_snapshot!("mismatched", run("(a]"));
+        insta::assert_snapshot!("unknown_char", run("a $ b"));
     }
 }

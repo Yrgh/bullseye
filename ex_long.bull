@@ -1,0 +1,325 @@
+{
+    // --- startup ---
+    config = Config::load(env.config_path(), context)?;
+    logger = new Logger::ctor(config.log_level(), config.log_sink());
+    logger.info(messages.starting_up(config.service_name()));
+
+    arena = new mut Arena::with_capacity(config.arena_size());
+    metrics = new Metrics::ctor(config.metrics_prefix(), arena.allocator());
+    clock = new Clock::monotonic();
+    started_at = clock.now();
+
+    if config.is_dry_run() {
+        logger.warn(messages.dry_run_enabled());
+        metrics.disable();
+    };
+
+    // open the listener before spawning workers
+    address = SocketAddr::parse(config.listen_address())?;
+    listener = Net::bind(address, context)?;
+    listener.set_nonblocking(flags.enabled())?;
+    logger.info(messages.listening(listener.local_addr()?));
+
+    // --- channels ---
+    job_channel = Channel::funnel(config.queue_depth());
+    job_sender &= job_channel.sender();
+    job_receiver &= job_channel.receiver();
+    result_channel = Channel::open(config.queue_depth());
+    result_sender &= result_channel.sender();
+    result_receiver &= result_channel.receiver();
+    shutdown_signal = Channel::broadcast(config.worker_count());
+    shared_config = new Arc::ctor(config.clone());
+
+    // --- workers ---
+    pool = new mut WorkerPool::ctor(config.worker_count(), arena.allocator());
+    while_spawning = pool.has_capacity();
+
+    if while_spawning {
+        worker_id = pool.next_id();
+        worker_inbox = job_receiver.clone();
+        worker_outbox = result_sender.clone();
+        worker_shutdown = shutdown_signal.subscribe();
+        worker = new Worker::ctor(worker_id, worker_inbox, worker_outbox, worker_shutdown);
+        pool.spawn(worker, shared_config.clone())?;
+        metrics.increment(metric_names.workers_spawned());
+    } else {
+        logger.warn(messages.pool_full(pool.len()));
+    };
+
+    // --- routing table ---
+    router = new mut Router::ctor(arena.allocator());
+    router.register(routes.health(), Handlers::health)?;
+    router.register(routes.status(), Handlers::status)?;
+    router.register(routes.submit(), Handlers::submit_job)?;
+    router.register(routes.cancel(), Handlers::cancel_job)?;
+    router.register(routes.metrics(), Handlers::export_metrics)?;
+    router.set_fallback(Handlers::not_found);
+    router.freeze();
+
+    // --- accept loop body ---
+    {
+        connection = listener.accept()?;
+        peer = connection.peer_addr()?;
+        logger.debug(messages.accepted(peer));
+        metrics.increment(metric_names.connections());
+
+        // reject early if the client is noisy
+        if rate_limiter.is_exceeded(peer) && config.rate_limiting() {
+            connection.write_status(status_codes.too_many_requests())?;
+            connection.close()?;
+            metrics.increment(metric_names.rate_limited());
+        } else {
+            buffer = new mut Buffer::with_capacity(config.read_buffer_size());
+            bytes_read = connection.read_into(buffer)?;
+            request = Request::parse(buffer.as_slice())?;
+
+            if request.is_empty() || bytes_read.is_zero() {
+                connection.close()?;
+            } else if request.body_len().greater_than(config.max_body()) {
+                connection.write_status(status_codes.payload_too_large())?;
+                connection.close()?;
+            } else {
+                handler = router.lookup(request.method(), request.path()).unwrap()?;
+                response = handler.invoke(request, job_sender, context)?;
+                connection.write_all(response.as_bytes())?;
+                connection.flush()?;
+            };
+        };
+    };
+
+    // --- request validation ---
+    {
+        header = request.headers().get(header_names.authorization());
+
+        if header.is_none() {
+            response = new Response::unauthorized(messages.missing_token());
+            return response;
+        };
+
+        token = Token::parse(header.unwrap()?)?;
+        session = sessions.find(token.session_id()).unwrap()?;
+
+        if session.is_expired(clock.now()) || session.is_revoked() {
+            sessions.remove(token.session_id());
+            metrics.increment(metric_names.auth_failures());
+            return new Response::unauthorized(messages.session_expired());
+        };
+
+        permissions = session.user().permissions();
+        allowed = permissions.contains(request.required_permission()) || session.user().is_admin();
+
+        if allowed {
+            audit_log.record(session.user().id(), request.path())?;
+        } else {
+            logger.warn(messages.forbidden(session.user().name(), request.path()));
+            return new Response::forbidden(messages.not_allowed());
+        };
+    };
+
+    // --- job submission ---
+    {
+        payload = Json::decode(request.body(), context)?;
+        kind = JobKind::from_name(payload.get(keys.kind()).unwrap()?)?;
+        priority = payload.get(keys.priority()).unwrap_or(defaults.priority());
+        deadline = clock.now().saturating_add(config.job_timeout());
+
+        job = new mut Job::ctor(id_source.next(), kind, priority);
+        job.set_deadline(deadline);
+        job.set_owner(session.user().id());
+        job.attach_payload(payload.take(keys.data()).unwrap()?);
+
+        if job.payload().is_large() {
+            blob = blob_store.put(job.payload().as_bytes())?;
+            job.replace_payload(new Payload::reference(blob.key()));
+        };
+
+        job_table.insert(job.id(), job.snapshot())?;
+        job_sender.send(job)?;
+        metrics.increment(metric_names.jobs_submitted());
+        return new Response::accepted(job_table.describe(job.id())?);
+    };
+
+    // --- job execution ---
+    {
+        job = job_receiver.recv()?;
+        span = tracer.start_span(span_names.execute(), job.id());
+
+        if job.deadline().is_before(clock.now()) {
+            result_sender.send(new JobResult::expired(job.id()))?;
+            span.finish();
+            return;
+        };
+
+        scratch = new mut Arena::with_capacity(config.scratch_size());
+
+        output = if job.kind().is_compression() {
+            compressor = new mut Compressor::ctor(scratch.allocator());
+            compressor.feed(job.payload().as_bytes())?;
+            compressor.finish()?;
+        } else if job.kind().is_hashing() {
+            hasher = new mut Hasher::ctor();
+            hasher.update(job.payload().as_bytes());
+            hasher.digest().to_bytes(scratch.allocator())?;
+        } else {
+            Transform::identity(job.payload().as_bytes(), scratch.allocator())?;
+        };
+
+        // copy out before the scratch arena dies
+        owned_output = output.clone_into(arena.allocator())?;
+        result_sender.send(new JobResult::success(job.id(), owned_output))?;
+        span.finish();
+    };
+
+    // --- result collection ---
+    {
+        result = result_receiver.recv()?;
+        entry = job_table.get_mut(result.job_id()).unwrap()?;
+
+        if result.is_success() {
+            entry.mark_complete(clock.now());
+            entry.store_output(result.into_output().unwrap()?);
+            metrics.increment(metric_names.jobs_succeeded());
+        } else if result.is_expired() {
+            entry.mark_expired(clock.now());
+            metrics.increment(metric_names.jobs_expired());
+        } else {
+            entry.mark_failed(result.error_message());
+            metrics.increment(metric_names.jobs_failed());
+
+            if entry.attempts().less_than(config.max_attempts()) && entry.is_retryable() {
+                entry.record_attempt();
+                delay = backoff.delay_for(entry.attempts());
+                retry_queue.push(entry.id(), clock.now().saturating_add(delay));
+            };
+        };
+
+        elapsed = entry.finished_at().duration_since(entry.created_at());
+        metrics.observe(metric_names.job_latency(), elapsed.as_millis() as F64);
+    };
+
+    // --- retry pump ---
+    {
+        next = retry_queue.peek();
+
+        if next.is_some() && next.unwrap()?.ready_at().is_before(clock.now()) {
+            pending = retry_queue.pop().unwrap()?;
+            job = job_table.rebuild(pending.job_id(), arena.allocator())?;
+            job_sender.send(job)?;
+            logger.debug(messages.retrying(pending.job_id()));
+        };
+    };
+
+    // --- cache maintenance ---
+    {
+        cache_guard = new mut CacheSweep::ctor(cache, clock.now());
+        candidate = cache_guard.next_candidate();
+
+        if candidate.is_some() {
+            key = candidate.unwrap()?.key().clone();
+            age = clock.now().duration_since(cache.created_at(key)?);
+
+            if age.greater_than(config.cache_ttl()) || cache.is_over_budget() {
+                evicted = cache.remove(key).unwrap()?;
+                metrics.add(metric_names.bytes_evicted(), evicted.len() as U64);
+            } else {
+                cache.touch(key)?;
+            };
+        };
+
+        cache_guard.finish();
+    };
+
+    // --- in-place initialization ---
+    slot = slab.reserve()?;
+    record = new (in slot.as_new()) Record::ctor(id_source.next(), clock.now());
+    record.set_label(labels.default_label());
+    header_slot = page.header_slot();
+    page_header = new mut (in header_slot) PageHeader::ctor(page.id(), page.checksum());
+    page_header.set_dirty(flags.enabled());
+    snapshot = new let record.snapshot();
+    staged = new mut builder.stage(snapshot, page_header.id());
+    staged.commit()?;
+
+    // --- storage flush ---
+    {
+        writer = new mut BufferedWriter::ctor(storage.open_segment()?, arena.allocator());
+        dirty = page_table.first_dirty();
+
+        if dirty.is_some() {
+            page = dirty.unwrap()?;
+            checksum = Crc::compute(page.bytes()) as U32;
+            writer.write_all(page.id().to_bytes().as_slice())?;
+            writer.write_all(checksum.to_bytes().as_slice())?;
+            writer.write_all(page.bytes())?;
+            page.clear_dirty();
+        };
+
+        writer.flush()?;
+        storage.sync()?;
+        wal.truncate_through(writer.last_sequence())?;
+    };
+
+    // --- projections ---
+    {
+        first = queue.front_mut().unwrap()?;
+        first.bump_priority(defaults.boost());
+
+        if first.priority().greater_than(limits.urgent()) {
+            yield mut first;
+        } else {
+            fallback = queue.back_mut().unwrap()?;
+            yield mut fallback;
+        };
+    };
+
+    // lengths were validated above
+    prefix = frame.get(frame.header_range()) unsafe catch!;
+    body = frame.get(frame.body_range()) unsafe catch!;
+    decoded = codec.decode(prefix, body, context)?;
+    handlers.dispatch(decoded.opcode(), decoded.operands())?;
+
+    // --- periodic reporting ---
+    {
+        now = clock.now();
+
+        if now.duration_since(last_report).greater_than(config.report_interval()) {
+            report = new mut Report::ctor(arena.allocator());
+            report.field(keys.uptime(), now.duration_since(started_at));
+            report.field(keys.queued(), job_sender.len());
+            report.field(keys.completed(), metrics.get(metric_names.jobs_succeeded()));
+            report.field(keys.failed(), metrics.get(metric_names.jobs_failed()));
+            report.field(keys.memory(), arena.bytes_used() as U64);
+            logger.info(report.render()?);
+            last_report = now;
+        };
+    };
+
+    // --- shutdown ---
+    if signals.interrupted() || signals.terminated() {
+        logger.info(messages.shutting_down());
+        listener.close()?;
+        shutdown_signal.send(Signal::stop())?;
+        job_sender.close();
+        pool.join_all(config.shutdown_timeout())?;
+        result_sender.close();
+
+        // drain anything the workers left behind
+        leftover = result_receiver.try_recv();
+
+        if leftover.is_some() {
+            job_table.apply(leftover.unwrap()?)?;
+        };
+
+        job_table.persist(storage, context)?;
+        metrics.flush(logger)?;
+        Mem::forget(logger.detach_sink());
+    };
+
+    exit_status = if pool.had_panics() {
+        ExitStatus::failure();
+    } else {
+        ExitStatus::success();
+    };
+
+    return exit_status
+}
