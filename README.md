@@ -1,6 +1,6 @@
 # Bullseye
 
-![License: Apache License 2.0](https://img.shields.io/badge/Apache-License-2.0-blue.svg)
+![License: Apache License 2.0](https://img.shields.io/badge/License-Apache_License_2.0-blue.svg)
 
 Bullseye is a compiled language based on two main ideas:
 - **Memory Safety**: No data races, or use-after-frees
