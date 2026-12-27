@@ -28,7 +28,7 @@ fn short_bench(c: &mut Criterion) {
                 ]
             },
             |trees| {
-                let _ = Parser::new(&trees, &line_locs).parse_finish::<StmtBlock>();
+                let _ = Parser::new(&trees, &line_locs, &mut Default::default()).parse_finish::<StmtBlock>();
             },
             BatchSize::SmallInput,
         )
@@ -38,14 +38,13 @@ fn short_bench(c: &mut Criterion) {
 const LONG_SRC: &str = include_str!("../ex_long.bull");
 
 fn long_bench(c: &mut Criterion) {
-    // println!("{LONG_SRC}");
     let line_locs = LineLocs::new(LONG_SRC);
     c.bench_function("lex long", |b| b.iter(|| lex(black_box(LONG_SRC))));
     let (trees, errs) = lex(LONG_SRC);
     assert!(errs.is_empty(), "errs={errs:#?}");
     c.bench_function("parse long", |b| {
         b.iter(|| {
-            let _ = Parser::new(&trees, &line_locs).parse_finish::<StmtBlock>();
+            let _ = Parser::new(&trees, &line_locs, &mut Default::default()).parse_finish::<StmtBlock>();
         })
     });
 }

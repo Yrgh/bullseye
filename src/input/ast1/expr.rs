@@ -14,40 +14,74 @@ use crate::input::{
     tokens::{Delimiter, Token},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExprId(u32);
+
+#[derive(Debug, Default)]
+pub struct ExprArena {
+    exprs: Vec<Expr>,
+    spans: Vec<Span>,
+}
+
+impl ExprArena {
+    pub fn alloc(&mut self, expr: Expr) -> ExprId {
+        let id = ExprId(u32::try_from(self.exprs.len()).expect("more than u32::MAX exprs"));
+        self.spans.push(expr.span_with_arena(self));
+        self.exprs.push(expr);
+        id
+    }
+
+    pub fn span(&self, id: ExprId) -> Span {
+        self.spans[id.0 as usize]
+    }
+
+    pub fn expr(&self, id: ExprId) -> &Expr {
+        &self.exprs[id.0 as usize]
+    }
+}
+
+impl std::ops::Index<ExprId> for ExprArena {
+    type Output = Expr;
+
+    fn index(&self, id: ExprId) -> &Expr {
+        self.expr(id)
+    }
+}
+
 #[derive(Debug)]
 pub enum Expr {
     Variable(Path),
-    Field(Box<Expr>, Sp<Ustr>),
+    Field(ExprId, Sp<Ustr>),
 
     /// `(expr)`: kept so spans and diagnostics cover the parentheses.
-    Group(Box<Expr>, Span),
+    Group(ExprId, Span),
     StmtBlock(StmtBlock),
 
-    Borrow(Span, AccessLetMut, Box<Expr>),
+    Borrow(Span, AccessLetMut, ExprId),
 
     Call(CallExpr),
     /// `new [let|mut ...] [(in expr)] <call>`
     NewExpr {
         span: Span,
         access: Option<AccessLetMut>,
-        in_expr: Option<Box<Expr>>,
+        in_expr: Option<ExprId>,
         call: CallExpr,
     },
 
-    As(Box<Expr>, AsTarget),
+    As(ExprId, AsTarget),
 
     If(If),
 
-    BoolAnd(Box<Expr>, Box<Expr>),
-    BoolOr(Box<Expr>, Box<Expr>),
+    BoolAnd(ExprId, ExprId),
+    BoolOr(ExprId, ExprId),
 
-    MutAssign(Box<Expr>, Box<Expr>),  // =
-    MetaAssign(Box<Expr>, Box<Expr>), // &=
+    MutAssign(ExprId, ExprId),  // =
+    MetaAssign(ExprId, ExprId), // &=
 }
 
 #[derive(Debug)]
 pub enum CallExprCall {
-    Method(Box<Expr>, Sp<Ustr>, FnParams),
+    Method(ExprId, Sp<Ustr>, FnParams),
     Function(Path, FnParams),
 }
 
@@ -81,9 +115,12 @@ impl Spanned for CallExpr {
 impl CallExpr {
     fn continue_parse_method(p: &mut Parser, expr: Expr, name: Sp<Ustr>) -> Option<Self> {
         let fn_params: FnParams = p.parse()?;
-        let mut span = Span::new(expr.span().start, fn_params.span().end);
+        let mut span = Span::new(
+            expr.span_with_arena(p.expr_arena()).start,
+            fn_params.span().end,
+        );
 
-        let call = CallExprCall::Method(Box::new(expr), name, fn_params);
+        let call = CallExprCall::Method(p.expr_arena_mut().alloc(expr), name, fn_params);
 
         let mut catches = Vec::new();
         while p.eat(Token::KwCatch) {
@@ -161,7 +198,7 @@ impl Pretty for CallExpr {
         match &self.call {
             CallExprCall::Method(left, name, params) => {
                 p.text("(");
-                p.scoped(|p2| left.fmt_pretty(p2));
+                p.scoped(|p2| p2.expr_arena().expr(*left).fmt_pretty(p2));
                 p.text(").");
                 p.text(name.as_str());
                 params.fmt_pretty(p);
@@ -207,10 +244,11 @@ impl Expr {
             p.expect(op.token())?;
 
             lhs = match op {
-                InfixOp::As => Self::As(Box::new(lhs), p.parse()?),
+                InfixOp::As => Self::As(p.expr_arena_mut().alloc(lhs), p.parse()?),
                 _ => {
-                    let rhs = Box::new(Self::parse_bp(p, r_bp)?);
-                    let lhs = Box::new(lhs);
+                    let rhs_expr = Self::parse_bp(p, r_bp)?;
+                    let rhs = p.expr_arena_mut().alloc(rhs_expr);
+                    let lhs = p.expr_arena_mut().alloc(lhs);
                     match op {
                         InfixOp::MutAssign => Self::MutAssign(lhs, rhs),
                         InfixOp::MetaAssign => Self::MetaAssign(lhs, rhs),
@@ -240,7 +278,7 @@ impl Expr {
                     expr = if peek_paren(p) {
                         Self::Call(CallExpr::continue_parse_method(p, expr, name)?)
                     } else {
-                        Self::Field(Box::new(expr), name)
+                        Self::Field(p.expr_arena_mut().alloc(expr), name)
                     };
                 }
                 _ => break,
@@ -255,8 +293,11 @@ impl Expr {
             Some(Token::KwLet | Token::KwMut) => {
                 let access: AccessLetMut = p.parse()?;
                 let expr: Expr = p.parse()?;
-                let span = Span::new(access.span().start, expr.span().end);
-                Some(Self::Borrow(span, access, Box::new(expr)))
+                let span = Span::new(
+                    access.span().start,
+                    expr.span_with_arena(p.expr_arena()).end,
+                );
+                Some(Self::Borrow(span, access, p.expr_arena_mut().alloc(expr)))
             }
             _ => Self::parse_postfix(p),
         }
@@ -273,7 +314,7 @@ impl Expr {
                 expect_end(p, "parenthesised expression")?;
                 Some(e)
             })?;
-            return Some(Self::Group(Box::new(inner?), span));
+            return Some(Self::Group(p.expr_arena_mut().alloc(inner?), span));
         }
 
         match peek_leaf(p) {
@@ -312,7 +353,7 @@ impl Expr {
                 expect_end(p, "`in` expression")?;
                 Some(e)
             })?;
-            Some(Box::new(inner?))
+            Some(p.expr_arena_mut().alloc(inner?))
         } else {
             None
         };
@@ -321,7 +362,7 @@ impl Expr {
         let Self::Call(call) = call else {
             p.add_ouch(Error::ouch(
                 "`new` must be followed by a function or method call",
-                call.span(),
+                call.span_with_arena(p.expr_arena()),
             ));
             return None;
         };
@@ -333,24 +374,22 @@ impl Expr {
             call,
         })
     }
-}
 
-impl Spanned for Expr {
-    fn span(&self) -> Span {
+    pub fn span_with_arena(&self, arena: &ExprArena) -> Span {
         match self {
             Expr::Group(_, span) => *span,
             Expr::StmtBlock(block) => block.span(),
             Expr::Borrow(span, _, _) => *span,
             Expr::Variable(p) => p.span(),
-            Expr::Field(l, field) => (l.span().start..field.span().end).into(),
+            Expr::Field(l, field) => (arena.span(*l).start..field.span().end).into(),
             Expr::Call(c) => c.span(),
             Expr::NewExpr { span, .. } => *span,
-            Expr::As(l, t) => (l.span().start..t.span().end).into(),
+            Expr::As(l, t) => (arena.span(*l).start..t.span().end).into(),
             Expr::If(if_expr) => if_expr.span(),
             Expr::BoolAnd(l, r)
             | Expr::BoolOr(l, r)
             | Expr::MutAssign(l, r)
-            | Expr::MetaAssign(l, r) => (l.span().start..r.span().end).into(),
+            | Expr::MetaAssign(l, r) => (arena.span(*l).start..arena.span(*r).end).into(),
         }
     }
 }
@@ -361,19 +400,19 @@ impl Pretty for Expr {
             Expr::StmtBlock(block) => block.fmt_pretty(p),
             Expr::Group(expr, _) => {
                 p.text("(");
-                p.scoped(|p2| expr.fmt_pretty(p2));
+                p.scoped(|p2| p2.expr_arena().expr(*expr).fmt_pretty(p2));
                 p.text(")");
             }
             Expr::Borrow(_, access, expr) => {
                 access.fmt_pretty(p);
                 p.text(" (");
-                p.scoped(|p2| expr.fmt_pretty(p2));
+                p.scoped(|p2| p2.expr_arena().expr(*expr).fmt_pretty(p2));
                 p.text(")");
             }
             Expr::Variable(path) => path.fmt_pretty(p),
             Expr::Field(expr, f) => {
                 p.text("(");
-                p.scoped(|p2| expr.fmt_pretty(p2));
+                p.scoped(|p2| p2.expr_arena().expr(*expr).fmt_pretty(p2));
                 p.text(").");
                 p.text(f.as_str());
             }
@@ -395,7 +434,7 @@ impl Pretty for Expr {
                     p.scoped(|p2| {
                         p2.text("in");
                         p2.newline();
-                        in_expr.fmt_pretty(p2);
+                        p2.expr_arena().expr(*in_expr).fmt_pretty(p2);
                     });
                     p.text(") ");
                 }
@@ -403,7 +442,7 @@ impl Pretty for Expr {
                 call.fmt_pretty(p);
             }
             Expr::As(expr, as_target) => {
-                expr.fmt_pretty(p);
+                p.expr_arena().expr(*expr).fmt_pretty(p);
                 p.text(" as ");
                 as_target.fmt_pretty(p);
             }
@@ -411,44 +450,44 @@ impl Pretty for Expr {
             Expr::BoolAnd(l, r) => {
                 p.text("(");
                 p.scoped(|p2| {
-                    l.fmt_pretty(p2);
+                    p2.expr_arena().expr(*l).fmt_pretty(p2);
                     p2.newline();
                     p2.text("&&");
                     p2.newline();
-                    r.fmt_pretty(p2);
+                    p2.expr_arena().expr(*r).fmt_pretty(p2);
                 });
                 p.text(")");
             }
             Expr::BoolOr(l, r) => {
                 p.text("(");
                 p.scoped(|p2| {
-                    l.fmt_pretty(p2);
+                    p2.expr_arena().expr(*l).fmt_pretty(p2);
                     p2.newline();
                     p2.text("||");
                     p2.newline();
-                    r.fmt_pretty(p2);
+                    p2.expr_arena().expr(*r).fmt_pretty(p2);
                 });
                 p.text(")");
             }
             Expr::MutAssign(l, r) => {
                 p.text("(");
                 p.scoped(|p2| {
-                    l.fmt_pretty(p2);
+                    p2.expr_arena().expr(*l).fmt_pretty(p2);
                     p2.newline();
                     p2.text("=");
                     p2.newline();
-                    r.fmt_pretty(p2);
+                    p2.expr_arena().expr(*r).fmt_pretty(p2);
                 });
                 p.text(")");
             }
             Expr::MetaAssign(l, r) => {
                 p.text("(");
                 p.scoped(|p2| {
-                    l.fmt_pretty(p2);
+                    p2.expr_arena().expr(*l).fmt_pretty(p2);
                     p2.newline();
                     p2.text("&=");
                     p2.newline();
-                    r.fmt_pretty(p2);
+                    p2.expr_arena().expr(*r).fmt_pretty(p2);
                 });
                 p.text(")");
             }
@@ -528,7 +567,7 @@ impl Pretty for AsTarget {
 #[derive(Debug)]
 pub struct If {
     span: Span,
-    cond: Box<Expr>,
+    cond: ExprId,
     then_block: StmtBlock,
     else_branch: Option<Box<ElseBranch>>,
 }
@@ -543,7 +582,8 @@ impl Parse for If {
     fn parse(p: &mut Parser) -> Option<Self> {
         let start = p.expect(Token::KwIf)?.start;
 
-        let cond = Box::new(Expr::parse(p)?);
+        let cond = p.parse()?;
+        let cond = p.expr_arena_mut().alloc(cond);
         let then_block: StmtBlock = p.parse()?;
         let mut end = then_block.span().end;
 
@@ -572,7 +612,7 @@ impl Parse for If {
 impl Pretty for If {
     fn fmt_pretty(&self, p: &mut Printer) {
         p.text("if (");
-        self.cond.fmt_pretty(p);
+        p.expr_arena().expr(self.cond).fmt_pretty(p);
         p.text(") ");
         self.then_block.fmt_pretty(p);
 

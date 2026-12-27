@@ -2,6 +2,7 @@ use ustr::Ustr;
 
 use crate::input::{
     Error, LineLocs, Sp, Span, Spanned,
+    ast1::expr::ExprArena,
     tokens::{Delimiter, Token, Tree},
 };
 
@@ -15,20 +16,27 @@ pub trait Speculate {
 
 pub struct Parser<'a> {
     trees: &'a [Tree],
-    line_locs: &'a LineLocs<'a>,
+
     pos: usize,
+
+    line_locs: &'a LineLocs<'a>,
+
     errors: Vec<Error>,
+
     next_span: Span,
     end_span: Span,
+
+    expr_arena: &'a mut ExprArena,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(
         trees: &'a [Tree],
         line_locs: &'a LineLocs<'a>,
+        expr_arena: &'a mut ExprArena,
     ) -> Self {
         let end_span = Span::from(line_locs.src().len()..line_locs.src().len());
-        
+
         Self {
             trees,
             line_locs,
@@ -36,6 +44,7 @@ impl<'a> Parser<'a> {
             errors: Vec::new(),
             next_span: trees.first().map(|t| t.span()).unwrap_or(end_span),
             end_span,
+            expr_arena,
         }
     }
 
@@ -142,6 +151,7 @@ impl<'a> Parser<'a> {
                 .unwrap_or(Span::new(full_span.start + 1, full_span.end)),
             end_span: Span::new(full_span.end - 1, full_span.end),
             errors: Vec::new(),
+            expr_arena: self.expr_arena,
         };
 
         let v = f(&mut p);
@@ -169,9 +179,12 @@ impl<'a> Parser<'a> {
     pub fn next_checkpoint(&mut self, token: Token) {
         while let Some(tree) = self.peek_tree() {
             match tree {
-                Tree::Leaf(tk, _) if tk == &token => break,
-                Tree::Group(_, skip, _) => self.pos += *skip as usize + 1,
-                Tree::Leaf(_, _) => break,
+                Tree::Leaf(tk, _) if tk == &token => {
+                    self.pos += 1;
+                    break;
+                }
+                Tree::Leaf(_, _) => self.pos += 1,
+                Tree::Group(_, skip, _) => self.pos += *skip as usize + 1
             }
         }
 
@@ -231,36 +244,18 @@ impl<'a> Parser<'a> {
         self.next_span
     }
 
-    #[track_caller]
     pub fn add_ouch(&mut self, error: Result<!, Error>) {
         let Err(error) = error;
         // panic!();
         self.errors.push(error);
     }
 
-    /// Forks the parser and runs a closure.
-    pub fn try_do<T, E>(
-        &mut self,
-        f: impl FnOnce(&mut Parser<'_>) -> Result<T, E>,
-    ) -> Result<T, E> {
-        let mut fork = Parser {
-            trees: self.trees,
-            line_locs: self.line_locs,
-            pos: self.pos,
-            errors: Vec::new(),
-            next_span: self.next_span,
-            end_span: self.end_span,
-        };
+    pub fn expr_arena(&self) -> &ExprArena {
+        self.expr_arena
+    }
 
-        let result = f(&mut fork);
-
-        if result.is_ok() {
-            self.pos = fork.pos;
-            self.errors.extend(fork.errors);
-            self.next_span = fork.next_span;
-        }
-
-        result
+    pub fn expr_arena_mut(&mut self) -> &mut ExprArena {
+        self.expr_arena
     }
 }
 

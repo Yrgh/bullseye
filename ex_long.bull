@@ -265,10 +265,10 @@
         first.bump_priority(defaults.boost());
 
         if first.priority().greater_than(limits.urgent()) {
-            yield mut first;
+            return mut first;
         } else {
             fallback = queue.back_mut().unwrap()?;
-            yield mut fallback;
+            return mut fallback;
         };
     };
 
@@ -321,5 +321,5 @@
         ExitStatus::success();
     };
 
-    return exit_status
+    return exit_status;
 }

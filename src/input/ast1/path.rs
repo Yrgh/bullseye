@@ -106,7 +106,7 @@ impl Pretty for Path {
         if self.is_root {
             p.text("pkg::");
         }
-        
+
         let mut needs_sep = false;
 
         for part in &self.parts {
@@ -115,7 +115,7 @@ impl Pretty for Path {
             } else {
                 needs_sep = true;
             }
-            
+
             part.fmt_pretty(p);
         }
     }
@@ -305,8 +305,10 @@ mod tests {
             .map(|src| {
                 let ll = LineLocs::new(src);
                 let (trees, _) = lex(src);
-                let p = Parser::new(&trees, &ll);
-                (src, Path::speculate(&p))
+                (
+                    src,
+                    Path::speculate(&Parser::new(&trees, &ll, &mut Default::default())),
+                )
             })
             .collect();
         insta::assert_debug_snapshot!(results);

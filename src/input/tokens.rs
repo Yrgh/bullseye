@@ -7,6 +7,7 @@ pub enum Delimiter {
     Paren,
     Square,
     Curly,
+    Angle,
 }
 
 impl Delimiter {
@@ -15,6 +16,7 @@ impl Delimiter {
             Self::Paren => "(",
             Self::Square => "[",
             Self::Curly => "{",
+            Self::Angle => "<",
         }
     }
 
@@ -23,6 +25,7 @@ impl Delimiter {
             Self::Paren => ")",
             Self::Square => "]",
             Self::Curly => "}",
+            Self::Angle => ">",
         }
     }
 }
@@ -63,6 +66,10 @@ pub enum Token {
     LSquare,
     #[token("]")]
     RSquare,
+    #[token("<")]
+    LAngle,
+    #[token(">")]
+    RAngle,
 
     // --- Keywords
     #[token("as")]
@@ -130,7 +137,7 @@ pub enum Token {
     Quoted,
     #[regex(r#""([^"\\]|\\.)*"#)]
     UnterminatedString,
-    #[regex(r#"-?[0-9]+(\.[0-9]+)?"#)]
+    #[regex(r#"-?[0-9][0-9_]*(\.[0-9_]+)?"#)]
     Number,
 
     // --- Symbols
@@ -162,6 +169,9 @@ pub enum Token {
     AttrPre,
     #[token("@!")]
     AttrIn,
+
+    #[token("..")]
+    RangeExcl,
 }
 
 impl Token {
@@ -170,6 +180,7 @@ impl Token {
             Self::LParen => Some(Delimiter::Paren),
             Self::LSquare => Some(Delimiter::Square),
             Self::LCurly => Some(Delimiter::Curly),
+            Self::LAngle => Some(Delimiter::Angle),
             _ => None,
         }
     }
@@ -179,6 +190,7 @@ impl Token {
             Self::RParen => Some(Delimiter::Paren),
             Self::RSquare => Some(Delimiter::Square),
             Self::RCurly => Some(Delimiter::Curly),
+            Self::RAngle => Some(Delimiter::Angle),
             _ => None,
         }
     }

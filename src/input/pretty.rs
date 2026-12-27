@@ -1,4 +1,4 @@
-use crate::input::Spanned;
+use crate::input::{Spanned, ast1::expr::ExprArena};
 
 pub trait Pretty {
     fn fmt_pretty(&self, p: &mut Printer);
@@ -8,14 +8,16 @@ pub struct Printer<'a> {
     src: &'a str,
     out: String,
     depth: usize,
+    expr_arena: &'a ExprArena,
 }
 
 impl<'a> Printer<'a> {
-    pub fn new(src: &'a str) -> Self {
+    pub fn new(src: &'a str, expr_arena: &'a ExprArena) -> Self {
         Self {
             src,
             out: String::new(),
             depth: 0,
+            expr_arena,
         }
     }
 
@@ -23,8 +25,8 @@ impl<'a> Printer<'a> {
         self.out
     }
 
-    pub fn pretty(src: &'a str, i: &impl Pretty) -> String {
-        let mut p = Self::new(src);
+    pub fn pretty(src: &'a str, expr_arena: &'a ExprArena, i: &impl Pretty) -> String {
+        let mut p = Self::new(src, expr_arena);
         i.fmt_pretty(&mut p);
         p.finish()
     }
@@ -52,5 +54,9 @@ impl<'a> Printer<'a> {
         f(self);
         self.depth -= 1;
         self.newline();
+    }
+
+    pub fn expr_arena(&self) -> &'a ExprArena {
+        self.expr_arena
     }
 }

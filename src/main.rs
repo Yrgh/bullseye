@@ -14,6 +14,9 @@ pub struct Args {
     // output: String,
     #[arg(value_name = "FILE")]
     input: Option<String>,
+
+    #[arg(long)]
+    index: Option<usize>,
 }
 
 #[salsa::db]
@@ -103,6 +106,12 @@ fn main() {
 
     let line_locs = LineLocs::new(&src);
 
+    if let Some(index) = args.index {
+        let (line, col) = line_locs.locate(index as u32);
+        println!("chosen index is {}:{col}", line+1);
+        return;
+    }
+
     println!("source has {} lines\n", line_locs.num_lines());
 
     let start = Instant::now();
@@ -114,13 +123,14 @@ fn main() {
     println!("lexing took {}us", start.elapsed().as_micros());
 
     let start = Instant::now();
-    let p = TkParser::new(&trees, &line_locs);
+    let mut expr_arena = Default::default();
+    let p = TkParser::new(&trees, &line_locs, &mut expr_arena);
 
     match p.parse_finish() {
         Ok(stmts) if errs.is_empty() => {
             println!("parsing took {}us", start.elapsed().as_micros());
             let stmts: StmtBlock = stmts;
-            println!("stmts: {}", Printer::pretty(&src, &stmts));
+            println!("stmts: {}", Printer::pretty(&src, &expr_arena, &stmts));
         }
         Ok(_) => {
             println!("parsing took {}us", start.elapsed().as_micros());

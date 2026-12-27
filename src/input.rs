@@ -143,8 +143,6 @@ impl<'a> LineLocs<'a> {
             )
             .collect();
 
-        // println!("{lines:?}");
-
         Self { lines, src }
     }
 
@@ -176,7 +174,7 @@ impl<'a> LineLocs<'a> {
 pub(crate) fn parse_str<T: Parse>(src: &str) -> Result<T, Vec<Error>> {
     let line_locs = LineLocs::new(src);
     let (trees, mut errs) = lex(src);
-    match Parser::new(&trees, &line_locs).parse_finish() {
+    match Parser::new(&trees, &line_locs, &mut Default::default()).parse_finish() {
         Ok(v) if errs.is_empty() => Ok(v),
         Ok(_) => Err(errs),
         Err(parse_errs) => {

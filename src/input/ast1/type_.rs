@@ -5,18 +5,24 @@ use crate::input::{
     ast1::path::Path,
     parsing::{Parse, Parser, Speculate, peek_leaf},
     pretty::{Pretty, Printer},
-    tokens::Token,
+    tokens::{Delimiter, Token},
 };
 
 #[derive(Debug)]
 pub enum Type {
     Path(Path),
+    Throw(ThrowType),
+    Null(Span),
+    UnsafeMut(Span, Box<Type>),
+    MaybeUninit(Span, Box<Type>), // unsafe null? X
 }
 
 impl Spanned for Type {
     fn span(&self) -> Span {
         match self {
             Self::Path(p) => p.span(),
+            Self::Throw(t) => t.span(),
+            Self::Null(s) | Self::UnsafeMut(s, _) | Self::MaybeUninit(s, _) => *s,
         }
     }
 }
@@ -36,6 +42,16 @@ impl Pretty for Type {
     fn fmt_pretty(&self, p: &mut Printer) {
         match self {
             Self::Path(path) => path.fmt_pretty(p),
+            Self::Throw(t) => t.fmt_pretty(p),
+            Self::Null(_) => p.text("null"),
+            Self::UnsafeMut(_, t) => {
+                p.text("unsafe mut");
+                p.scoped(|p2| t.fmt_pretty(p2));
+            }
+            Self::MaybeUninit(_, t) => {
+                p.text("unsafe null?");
+                p.scoped(|p2| t.fmt_pretty(p2));
+            }
         }
     }
 }
@@ -136,6 +152,81 @@ impl Pretty for AccessLetMut {
         match self {
             Self::Let(_) => p.text("let"),
             Self::Mut(_) => p.text("mut"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ThrowType {
+    pub span: Span,
+    pub elems: Vec<ThrowTypeElem>,
+}
+
+impl Spanned for ThrowType {
+    fn span(&self) -> Span {
+        self.span
+    }
+}
+
+impl Parse for ThrowType {
+    fn parse(p: &mut Parser) -> Option<Self> {
+        let kw_span = p.expect(Token::KwThrow)?;
+        let (elems, dspan) = p.expect_delims(Delimiter::Angle, |p2| p2.comma_separated())?;
+        Some(Self {
+            span: Span::new(kw_span.start, dspan.end),
+            elems,
+        })
+    }
+}
+
+impl Speculate for ThrowType {
+    fn speculate(p: &Parser) -> bool {
+        p.peek_token(Token::KwThrow)
+    }
+}
+
+impl Pretty for ThrowType {
+    fn fmt_pretty(&self, p: &mut Printer) {
+        p.text("throw<");
+        p.scoped(|p2| {
+            for elem in &self.elems {
+                match elem {
+                    ThrowTypeElem::Spread(s, _) => p2.slice(s),
+                    ThrowTypeElem::Type(t) => t.fmt_pretty(p2),
+                }
+                p2.text(",");
+                p2.newline();
+            }
+        });
+        p.text(">");
+    }
+}
+
+#[derive(Debug)]
+// ..E or Type
+pub enum ThrowTypeElem {
+    Type(Type),
+    Spread(Span, Sp<Ustr>),
+}
+
+impl Spanned for ThrowTypeElem {
+    fn span(&self) -> Span {
+        match self {
+            Self::Type(t) => t.span(),
+            Self::Spread(s, _) => *s,
+        }
+    }
+}
+
+impl Parse for ThrowTypeElem {
+    fn parse(p: &mut Parser) -> Option<Self> {
+        if p.peek_token(Token::RangeExcl) {
+            let dots = p.expect(Token::RangeExcl)?;
+            let name_span = p.expect(Token::Ident)?;
+            let name = p.intern(name_span);
+            Some(Self::Spread(Span::new(dots.start, name_span.end), name))
+        } else {
+            Some(Self::Type(p.parse()?))
         }
     }
 }

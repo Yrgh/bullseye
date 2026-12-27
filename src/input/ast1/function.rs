@@ -1,16 +1,9 @@
 use ustr::Ustr;
 
 use crate::input::{
-    Error, Sp, Span, Spanned,
-    ast1::{
-        expr::Expr,
-        item::GenericName,
-        stmt::StmtBlock,
-        type_::{AccessMode, Type},
-    },
-    parsing::{Parse, Parser, Speculate, peek_leaf},
-    pretty::{Pretty, Printer},
-    tokens::{Delimiter, Token},
+    Error, Sp, Span, Spanned, ast1::{
+        expr::Expr, item::GenericName, stmt::StmtBlock, type_::{AccessLetMut, AccessMode, ThrowType, Type},
+    }, parsing::{Parse, Parser, Speculate}, pretty::{Pretty, Printer}, tokens::{Delimiter, Token},
 };
 
 #[derive(Debug)]
@@ -53,53 +46,168 @@ impl Pretty for FnParams {
     }
 }
 
-pub struct Signature {
-    pub args: Vec<FnArg>,
-    pub ret: Option<(ReturnForm, Type)>,
+#[derive(Debug)]
+pub struct Context {
+    pub span: Span,
+    pub elems: Vec<ContextElem>,
 }
 
-pub struct NormalFunctionDef {
+impl Spanned for Context {
+    fn span(&self) -> Span {
+        self.span
+    }
+}
+
+impl Parse for Context {
+    fn parse(p: &mut Parser) -> Option<Self> {
+        let kw_span = p.expect(Token::KwCtx)?;
+        let (elems, dspan) = p.expect_delims(Delimiter::Paren, |p2| p2.comma_separated())?;
+        Some(Self {
+            span: Span::new(kw_span.start, dspan.end),
+            elems,
+        })
+    }
+}
+
+impl Speculate for Context {
+    fn speculate(p: &Parser) -> bool {
+        p.peek_token(Token::KwCtx)
+    }
+}
+
+#[derive(Debug)]
+// ..E or let/mut x: Type
+pub enum ContextElem {
+    Var {
+        acc: AccessLetMut,
+        name: Sp<Ustr>,
+        ty: Type,
+    },
+    Spread(Span, Sp<Ustr>),
+}
+
+impl Spanned for ContextElem {
+    fn span(&self) -> Span {
+        match self {
+            Self::Var { acc, ty, .. } => Span::new(acc.span().start, ty.span().end),
+            Self::Spread(s, _) => *s,
+        }
+    }
+}
+
+impl Parse for ContextElem {
+    fn parse(p: &mut Parser) -> Option<Self> {
+        if p.peek_token(Token::RangeExcl) {
+            let dots = p.expect(Token::RangeExcl)?;
+            let name_span = p.expect(Token::Ident)?;
+            let name = p.intern(name_span);
+            Some(Self::Spread(Span::new(dots.start, name_span.end), name))
+        } else {
+            let acc = p.parse()?;
+            let name_span = p.expect(Token::Ident)?;
+            let name = p.intern(name_span);
+            p.expect(Token::Colon)?;
+            let ty = p.parse()?;
+            Some(Self::Var { acc, name, ty })
+        }
+    }
+}
+
+pub struct Signature {
+    // Does NOT include the fn keyword
     pub span: Span,
     pub name: GenericName,
+
     pub args: Vec<FnArg>,
-    pub ret: Option<(ReturnForm, Type)>,
-    // pub throws: Option<ThrowType>,
-    pub code: Option<StmtBlock>,
+    pub ctx: Option<Context>,
+
+    // Whether we are doing return (false) or return new (true)
+    pub ret_new: bool,
+    pub ret_am: AccessMode,
+    pub ret_ty: Type,
+    // No return specified = return null
+    pub throws: Option<ThrowType>,
 }
 
-impl Parse for NormalFunctionDef {
+impl Spanned for Signature {
+    fn span(&self) -> Span {
+        self.span
+    }
+}
+
+impl Parse for Signature {
     fn parse(p: &mut Parser) -> Option<Self> {
-        let fn_span = p.expect(Token::KwFn)?;
         let name: GenericName = p.parse()?;
+        let (args, dspan) = p.expect_delims(Delimiter::Paren, |p2| p2.comma_separated())?;
 
-        let (args, args_span) = p.expect_delims(Delimiter::Paren, |p2| p2.comma_separated())?;
-        let mut span_end = args_span.end;
+        let mut end = dspan.end;
 
-        let ret = if ReturnForm::speculate(p) {
-            let rf: ReturnForm = p.parse()?;
-            let ty: Type = p.parse()?;
-            span_end = ty.span().end;
-            Some((rf, ty))
+        let ctx = if Context::speculate(p) {
+            let ctx: Context = p.parse()?;
+            end = ctx.span().end;
+            Some(ctx)
         } else {
-            p.expect(Token::Semi)?;
             None
         };
 
-        let code = if StmtBlock::speculate(p) {
-            let block: StmtBlock = p.parse()?;
-            span_end = block.span().end;
-            Some(block)
+        let (ret_new, ret_am, ret_ty) = if p.eat(Token::KwReturn) {
+            let ret_new = p.eat(Token::KwNew);
+            let ret_am = p.parse()?;
+            let ret_ty: Type = p.parse()?;
+            end = ret_ty.span().end;
+            (ret_new, ret_am, ret_ty)
+        } else {
+            (
+                false,
+                AccessMode::Own(Span::new(0, 0)),
+                Type::Null(Span::new(0, 0)),
+            )
+        };
+
+        let throws = if p.peek_token(Token::KwThrow) {
+            let throw: ThrowType = p.parse()?;
+            end = throw.span().end;
+            Some(throw)
         } else {
             None
         };
 
         Some(Self {
-            span: Span::new(fn_span.start, span_end),
+            span: Span::new(name.span().start, end),
             name,
             args,
-            ret,
-            code,
+            ctx,
+            ret_new,
+            ret_am,
+            ret_ty,
+            throws,
         })
+    }
+}
+
+pub struct FunctionDef {
+    pub span: Span,
+    pub sig: Signature,
+    pub block: StmtBlock
+}
+
+impl Parse for FunctionDef {
+    fn parse(p: &mut Parser) -> Option<Self> {
+        let start = p.expect(Token::KwFn)?.start;
+        let sig: Signature = p.parse()?;
+        let block: StmtBlock = p.parse()?;
+
+        Some(Self {
+            span: Span::new(start, block.span().end),
+            sig,
+            block,
+        })
+    }
+}
+
+impl Speculate for FunctionDef {
+    fn speculate(p: &Parser) -> bool {
+        p.peek_token(Token::KwFn)
     }
 }
 
@@ -139,7 +247,6 @@ impl Parse for AccessOrNew {
 
 pub enum ArgName {
     Self_(Span),
-    Ctx(Span),
     Ident(Sp<Ustr>),
 }
 
@@ -147,8 +254,6 @@ impl Parse for ArgName {
     fn parse(p: &mut Parser) -> Option<Self> {
         if p.peek_token(Token::KwSelf) {
             Some(Self::Self_(p.expect(Token::KwSelf)?))
-        } else if p.peek_token(Token::KwCtx) {
-            Some(Self::Ctx(p.expect(Token::KwCtx)?))
         } else if p.peek_token(Token::Ident) {
             let span = p.expect(Token::Ident)?;
             Some(Self::Ident(p.intern(span)))
@@ -160,43 +265,4 @@ impl Parse for ArgName {
             None
         }
     }
-}
-
-pub enum ReturnForm {
-    ReturnNew,
-    ReturnOwn,
-    YieldNew(AccessMode),
-    YieldOther(AccessMode),
-}
-
-impl Parse for ReturnForm {
-    fn parse(p: &mut Parser) -> Option<Self> {
-        if p.eat(Token::KwYield) {
-            if p.eat(Token::KwNew) {
-                Some(Self::YieldNew(p.parse()?))
-            } else {
-                Some(Self::YieldOther(p.parse()?))
-            }
-        } else if p.eat(Token::KwReturn) {
-            if p.eat(Token::KwNew) {
-                Some(Self::ReturnNew)
-            } else {
-                Some(Self::ReturnOwn)
-            }
-        } else {
-            p.add_ouch(Error::ouch("expected `yield` or `return`", p.span()));
-            None
-        }
-    }
-}
-
-impl Speculate for ReturnForm {
-    fn speculate(p: &Parser) -> bool {
-        matches!(peek_leaf(p), Some(Token::KwReturn | Token::KwYield))
-    }
-}
-
-pub struct DropDef {
-    pub span: Span,
-    pub is_enabled: bool,
 }
