@@ -80,8 +80,9 @@ Entry points (name is irrelevant for `@@EntryPoint`, main is convention) must be
 
 ## Variables
 
-Variables are declared with one of 3 modes:
+Variables are declared with one of 4 modes:
 - `own`: a value that can be moved and mutated
+- `xcl`: an *exclusive* mutable borrow that destroys the value when released
 - `mut`: an *exclusive* borrow permitting mutation
 - `let`: an *aliased* borrow *not* permitting mutation
 
@@ -96,7 +97,7 @@ Bullseye intentionally limits the number of operators written using symbols. You
 
 Mut-assignment (`=`) only works when the right side is an `own` value and the left is either `mut` or `own`. The operator returns the old value as an `own`, so a swap can be written simply as `x = y = x;`
 
-Meta-assignment (`&=`) initializes a variable. Unlike mut-assignment, it requires an uninitialized place on the left, and the mode of the place (i.e. `own`, `let`, `mut`) is reflected on the right. For borrow variables, `&=` assigns where the borrow *points*, exactly once.
+Meta-assignment (`&=`) initializes a variable or repoints a pointer. Unlike mut-assignment, it requires an uninitialized place on the left, and the mode of the place (i.e. `own`, `let`, `mut`) is reflected on the right. For borrow variables, `&=` assigns where the borrow *points*. Meta-assignment can also be used to assign a new pointer to a borrow, provided the compiler can prove the pointer is shorter-lived than the pointee.
 
 ```
 // Initialization with &= assigns a pointer to the variable
@@ -117,13 +118,13 @@ When you call a function, you must handle any errors it may `throw` before doing
 - `?`: sends any remaining errors to the caller, requiring those errors appear in this function's signature.
 - `unsafe catch!`: considers an error impossible, aborting the program in debug and causing UB in release, if an error is found.
 
-Errors don't go up the stack without the author's consent. It is up to each function to exhaustively state and handle errors, so no stray ones attack your prod.
+Errors don't go up the stack without the function's consent. It is up to each function to exhaustively state and handle errors, so no stray ones attack your prod.
 
 ## Standard library
 
-Bullseye keeps (will keep) a very small `core` package, containing things like the integer types and a few common interfaces. The philosophy of `core` is that it must work on any compile target.
+Bullseye keeps (will keep) a `Core` package, containing things like the integer types and common interfaces. The philosophy of `Core` is that it must work on any compile target.
 
-`std` is a library like any other. It must be imported, and *it* provides things like `Box` and standard output. It has many packages, including, but not limited to:
+`std` is a library like any other. It must be imported, and *it* provides things like standard output and UTF-8, not `Core`. It has many packages, including, but not limited to:
 - `Iter` - iterators
 - `Io` - file and console I/O
 - `Str8` - UTF-8 strings
@@ -134,11 +135,11 @@ Bullseye keeps (will keep) a very small `core` package, containing things like t
 
 ## Documentation
 
-[Spec.md] contains the language spec, although it will eventually be finalized and reworked into a set of formal spec docs and some tutorials.
+The formal spec docs are in progress and subject to change. Tutorials will be available around launch.
 
 ## AI Policy
 
-What little LLM-generated code is used is verified or rewritten by a human. No AI-generated material is to appear in documentation, tutorials, or examples.
+All LLM-generated code is verified or rewritten by a human. All documentation and tutorials are written by a human.
 
 ## Contributing
 
